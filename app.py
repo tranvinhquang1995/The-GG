@@ -4,6 +4,8 @@ import re
 import os
 import base64
 import sys
+import html
+from urllib.parse import urlparse
 
 # Đảm bảo Streamlit luôn tìm thấy các file module cục bộ bằng cách gán cứng đường dẫn root vào sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -69,7 +71,7 @@ st.markdown("""
     }
     .tooltip-container .tooltip-image {
         visibility: hidden;
-        position: absolute;
+        position: fixed;
         z-index: 99999;
         border: 3px solid #FF4B4B;
         border-radius: 8px;
@@ -77,14 +79,15 @@ st.markdown("""
         padding: 5px;
         box-shadow: 0 4px 15px rgba(0,0,0,0.6);
         top: 50%;
-        left: 102%;
+        right: 24px;
         transform: translateY(-50%);
         opacity: 0;
         transition: opacity 0.2s ease, visibility 0.2s ease;
+        pointer-events: none;
         
-        /* Tăng kích thước hình ảnh lên 50% (Rộng tối đa 375px, Cao tối đa 270px) */
-        max-width: 375px;
-        max-height: 270px;
+        /* Giới hạn kích thước để không bị tràn khỏi viewport */
+        max-width: min(375px, calc(100vw - 48px));
+        max-height: min(270px, calc(100vh - 48px));
         width: auto;
         height: auto;
     }
@@ -95,28 +98,91 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# Helper đọc st.secrets an toàn khi chạy local chưa có file secrets.toml
+def get_secret(key, default=None):
+    try:
+        return st.secrets.get(key, default)
+    except Exception:
+        return default
+
+def render_portal_link(portal_link):
+    if pd.isna(portal_link):
+        st.markdown("**🔗 Đường dẫn truy cập:** *Chưa có*")
+        return
+    link_str = str(portal_link).strip()
+    if not link_str or link_str.lower() == "nan":
+        st.markdown("**🔗 Đường dẫn truy cập:** *Chưa có*")
+        return
+    if ": " in link_str:
+        label, url = link_str.split(": ", 1)
+        url = url.strip()
+        if urlparse(url).scheme in ("http", "https"):
+            st.markdown(f"**🔗 Đường dẫn truy cập:** {html.escape(label)}: [{url}]({url})")
+        else:
+            st.markdown(f"**🔗 Đường dẫn truy cập:** {html.escape(label)}")
+        st.code(url, language="")
+    else:
+        if urlparse(link_str).scheme in ("http", "https"):
+            st.markdown(f"**🔗 Đường dẫn truy cập:** [{link_str}]({link_str})")
+        else:
+            st.markdown("**🔗 Đường dẫn truy cập:**")
+        st.code(link_str, language="")
+
+def render_game_card(portal, game_name, category=None):
+    game_name_str = str(game_name).strip()
+    parts = game_name_str.split(" ", 1)
+    img_url = get_local_image_base64(portal, game_name_str)
+
+    if len(parts) == 2 and parts[0].isdigit():
+        game_title = f"<span style='color: #FF4B4B; font-weight: bold;'>{html.escape(parts[0])}</span> | {html.escape(parts[1])}"
+    else:
+        game_title = html.escape(game_name_str)
+
+    if category is not None:
+        game_text = f"📂 <b>{html.escape(str(category))}</b> | {game_title}"
+    else:
+        game_text = game_title
+
+    safe_alt = html.escape(game_name_str, quote=True)
+    if img_url:
+        game_html = f"""
+        <div class='tooltip-container'>
+            <div class='game-card'>
+                <span>{game_text}</span>
+            </div>
+            <img class='tooltip-image' src='{img_url}' alt="{safe_alt}">
+        </div>
+        """
+    else:
+        game_html = f"<div class='game-card'><span>{game_text}</span></div>"
+
+    st.markdown(game_html, unsafe_allow_html=True)
+
 # 2. Cấu hình URL xuất CSV từ 2 Tabs mới của bạn
-G_SHEET_GAMES_URL = st.secrets.get(
+G_SHEET_GAMES_URL = get_secret(
     "g_sheet_games_url", 
     "the_gg_games_tab.csv" # Mặc định chạy local bằng file CSV đi kèm
 )
-G_SHEET_ACCOUNTS_URL = st.secrets.get(
+G_SHEET_ACCOUNTS_URL = get_secret(
     "g_sheet_accounts_url", 
     "the_gg_accounts_tab.csv"
 )
 
 # Hàm tự động quét và sinh Base64 cho ảnh lưu cục bộ trong thư mục 'images/' trên GitHub (Phương án 1 bảo mật tối đa)
+@st.cache_data(show_spinner=False)
 def get_local_image_base64(portal, game_name):
     parts = str(game_name).strip().split(" ", 1)
     if not (len(parts) == 2 and parts[0].isdigit()):
         return ""
     
+    safe_portal = os.path.basename(str(portal).strip())
     game_code = parts[0]
+    images_dir = os.path.join(current_dir, "images")
     # Hỗ trợ cả 2 định dạng phân tách gạch dưới _ và gạch ngang -
     for sep in ["_", "-"]:
         for ext in ["png", "jpg", "jpeg", "webp", "gif"]:
-            local_path = f"images/{portal}{sep}{game_code}.{ext}"
-            if os.path.exists(local_path):
+            local_path = os.path.join(images_dir, f"{safe_portal}{sep}{game_code}.{ext}")
+            if os.path.isfile(local_path):
                 try:
                     with open(local_path, "rb") as f:
                         data = f.read()
@@ -132,13 +198,14 @@ def get_local_image_base64(portal, game_name):
 def load_games_data(url_or_path):
     try:
         df = pd.read_csv(url_or_path, dtype={'Portal': str})
+        # Tự động điền các ô trống do gộp dòng (ffill) trước khi ép chuỗi để tránh tạo Portal "nan"
+        df['Portal'] = df['Portal'].replace(r'^\s*$', pd.NA, regex=True).ffill()
+        df = df.dropna(subset=['Portal']).copy()
         df['Portal'] = df['Portal'].astype(str).str.strip()
-        
-        # Tự động điền các ô trống do gộp dòng (ffill) cho các trường thông tin chung của Portal
-        df['Portal'] = df['Portal'].ffill()
-        df['Link'] = df['Link'].ffill()
-        df['Minigame nhà'] = df['Minigame nhà'].ffill()
-        df['Thể loại'] = df.groupby('Portal')['Thể loại'].ffill()
+
+        df['Link'] = df.groupby('Portal')['Link'].ffill()
+        df['Minigame nhà'] = df.groupby('Portal')['Minigame nhà'].ffill()
+        df['Thể loại'] = df.groupby('Portal')['Thể loại'].ffill().fillna("Khác")
         df['Game'] = df['Game'].fillna("Không rõ tên")
         
         return df
@@ -151,11 +218,13 @@ def load_games_data(url_or_path):
 def load_accounts_data(url_or_path):
     try:
         df = pd.read_csv(url_or_path, dtype={'Portal': str})
-        df['Portal'] = df['Portal'].astype(str).str.strip()
-        df['Username'] = df['Username'].astype(str).str.strip()
-        df['Password'] = df['Password'].astype(str).str.strip()
+        df['Portal'] = df['Portal'].fillna('').astype(str).str.strip()
+        df['Username'] = df['Username'].fillna('').astype(str).str.strip()
+        df['Password'] = df['Password'].fillna('').astype(str).str.strip()
+        df = df[(df['Portal'] != '') & (df['Username'] != '')].copy()
         return df
     except Exception as e:
+        st.warning(f"⚠️ Không thể tải dữ liệu Accounts: {e}")
         return pd.DataFrame(columns=['Portal', 'Username', 'Password'])
 
 # Tải dữ liệu vào ứng dụng
@@ -163,22 +232,25 @@ df_games = load_games_data(G_SHEET_GAMES_URL)
 df_accounts = load_accounts_data(G_SHEET_ACCOUNTS_URL)
 
 if df_games is not None:
+    # Chuyển chế độ màn hình bằng Radio ngang ở đầu trang
+    app_mode = st.radio(
+        "Chế độ màn hình",
+        options=["🎮 Quản lý Cổng Game", "📎 Attachment Center"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="app_mode",
+    )
+
     # --- PHẦN SIDEBAR TRÁI ---
     st.sidebar.markdown("<h2 style='text-align: center; color: #FF4B4B;'>🎮 THE GG APP</h2>", unsafe_allow_html=True)
     st.sidebar.write("---")
     
-    # 🧭 QUẢN LÝ HIỂN THỊ SIDEBAR DỰA TRÊN CHẾ ĐỘ MÀN HÌNH (st.session_state.app_mode)
-    if st.session_state.app_mode == "🎮 Quản lý Cổng Game":
+    # 🧭 QUẢN LÝ HIỂN THỊ SIDEBAR DỰA TRÊN CHẾ ĐỘ MÀN HÌNH (app_mode)
+    if app_mode == "🎮 Quản lý Cổng Game":
         # Nút bấm làm mới dữ liệu thủ công
         if st.sidebar.button("🔄 Làm mới dữ liệu", use_container_width=True):
             st.cache_data.clear()
             st.rerun()
-            
-        # Nút bấm chuyển trang sang Attachment Center (Mỗi nút 1 dòng cân đối)
-        if st.sidebar.button("📎 Attachment Center", use_container_width=True):
-            st.session_state.app_mode = "📎 Attachment Center"
-            st.rerun()
-       # st.sidebar.button("📎 Attachment Center (Bảo trì)", use_container_width=True, disabled=True)
 
         # Danh sách các Portal duy nhất
         portals = sorted(df_games['Portal'].unique())
@@ -204,29 +276,18 @@ if df_games is not None:
         if df_accounts is not None and not df_accounts.empty:
             st.sidebar.write(f"- Tổng số tài khoản test: `{len(df_accounts)}`")
             
-    elif st.session_state.app_mode == "📎 Attachment Center":
-        # Nút bấm chuyển quay trở lại trang chủ
-        if st.sidebar.button("🎮 Quản lý Cổng Game", use_container_width=True):
-            st.session_state.app_mode = "🎮 Quản lý Cổng Game"
-            st.rerun()
-            
-        st.sidebar.info("💡 Click Upload Google Drive trước để upload file gốc.  \nClick Upload Google Drive sau khi nén để upload file đã nén.")
-        
-    # Thêm Copyright trong Sidebar
-    st.sidebar.write("---")
-    st.sidebar.markdown(
-        "<div style='text-align: center; color: #888888; font-size: 11px;'>© 2026 The GG App<br>Developed by <b>Nobita</b></div>", 
-        unsafe_allow_html=True
-    )
+    elif app_mode == "📎 Attachment Center":
+        st.sidebar.info("💡 Upload file ảnh/video và nhấn **Compress (Nén file)** để giảm dung lượng xuống dưới 20MB.  \n*(Tính năng upload Google Drive đang tạm tắt.)*")
 
     # ================= MÀN HÌNH CHÍNH =================
     if st.session_state.app_mode == "🎮 Quản lý Cổng Game":
         # Áp dụng bộ lọc tìm kiếm TOÀN CỤC nếu có nhập từ khóa
         if search_query:
-            st.markdown(f"<div class='main-title'>Kết quả tìm kiếm: \\\"{search_query}\\\"</div>", unsafe_allow_html=True)
+            safe_query = html.escape(search_query)
+            st.markdown(f"<div class='main-title'>Kết quả tìm kiếm: \"{safe_query}\"</div>", unsafe_allow_html=True)
             st.write("---")
             
-            filtered_games = df_games[df_games['Game'].str.contains(search_query, case=False, na=False)]
+            filtered_games = df_games[df_games['Game'].astype(str).str.contains(search_query, case=False, na=False, regex=False)]
             
             if filtered_games.empty:
                 st.warning("❌ Không tìm thấy game nào khớp với từ khóa tìm kiếm trên toàn hệ thống.")
@@ -236,39 +297,10 @@ if df_games is not None:
                 
                 for portal_id, group in grouped_results:
                     st.markdown(f"#### 📍 Portal {portal_id}")
-                    portal_link = group.iloc[0]['Link']
-                    
-                    link_str = str(portal_link).strip()
-                    if ": " in link_str:
-                        label, url = link_str.split(": ", 1)
-                        st.markdown(f"**🔗 Đường dẫn truy cập:** {label}: [{url}]({url})")
-                    else:
-                        st.markdown(f"**🔗 Đường dẫn truy cập:** [{link_str}]({link_str})")
+                    render_portal_link(group.iloc[0]['Link'])
                     
                     for idx, row in group.iterrows():
-                        parts = row['Game'].strip().split(" ", 1)
-                        img_url = get_local_image_base64(row['Portal'], row['Game'])
-                        
-                        # Xác định chuỗi tên hiển thị
-                        if len(parts) == 2 and parts[0].isdigit():
-                            game_text = f"📂 <b>{row['Thể loại']}</b> | <span style='color: #FF4B4B; font-weight: bold;'>{parts[0]}</span> | {parts[1]}"
-                        else:
-                            game_text = f"📂 <b>{row['Thể loại']}</b> | {row['Game']}"
-                            
-                        # Dựng thẻ HTML hover hình ảnh
-                        if img_url:
-                            game_html = f"""
-                            <div class='tooltip-container'>
-                                <div class='game-card'>
-                                    <span>{game_text}</span>
-                                </div>
-                                <img class='tooltip-image' src='{img_url}' alt='{row["Game"]}'>
-                            </div>
-                            """
-                        else:
-                            game_html = f"<div class='game-card'><span>{game_text}</span></div>"
-                            
-                        st.markdown(game_html, unsafe_allow_html=True)
+                        render_game_card(row['Portal'], row['Game'], category=row['Thể loại'])
                     st.write("")
             st.write("---")
             
@@ -279,14 +311,10 @@ if df_games is not None:
             portal_link = first_row['Link']
             minigames_raw = first_row['Minigame nhà']
             
-            st.markdown(f"<div class='main-title'>Portal {selected_portal}</div>", unsafe_allow_html=True)
+            safe_portal = html.escape(str(selected_portal))
+            st.markdown(f"<div class='main-title'>Portal {safe_portal}</div>", unsafe_allow_html=True)
             
-            link_str = str(portal_link).strip()
-            if ": " in link_str:
-                label, url = link_str.split(": ", 1)
-                st.markdown(f"**🔗 Đường dẫn truy cập:** {label}: [{url}]({url})")
-            else:
-                st.markdown(f"**🔗 Đường dẫn truy cập:** [{link_str}]({link_str})")
+            render_portal_link(portal_link)
                 
             st.write("---")
             
@@ -302,29 +330,7 @@ if df_games is not None:
                     cat_data = portal_games[portal_games['Thể loại'] == category]
                     
                     for idx, row in cat_data.iterrows():
-                        game_name = row['Game']
-                        parts = game_name.strip().split(" ", 1)
-                        img_url = get_local_image_base64(row['Portal'], row['Game'])
-                        
-                        if len(parts) == 2 and parts[0].isdigit():
-                            game_text = f"<span style='color: #FF4B4B; font-weight: bold;'>{parts[0]}</span> | {parts[1]}"
-                        else:
-                            game_text = game_name
-                            
-                        # Dựng thẻ HTML hover hình ảnh
-                        if img_url:
-                            game_html = f"""
-                            <div class='tooltip-container'>
-                                <div class='game-card'>
-                                    <span>{game_text}</span>
-                                </div>
-                                <img class='tooltip-image' src='{img_url}' alt={game_name}>
-                            </div>
-                            """
-                        else:
-                            game_html = f"<div class='game-card'><span>{game_text}</span></div>"
-                            
-                        st.markdown(game_html, unsafe_allow_html=True)
+                        render_game_card(row['Portal'], row['Game'])
                     st.write("")
                     
             # CỘT PHẢI: MINIGAME NHÀ & TÀI KHOẢN KHÁCH HÀNG
@@ -335,11 +341,11 @@ if df_games is not None:
                     st.info("Cổng này hiện **không có** Minigame nhà.")
                 else:
                     # Tách các minigame nếu chúng cách nhau bằng thẻ <br> hoặc xuống dòng
-                    m_list = re.split(r'<br>|\n', str(minigames_raw))
+                    m_list = re.split(r'<br\s*/?>|\n', str(minigames_raw), flags=re.IGNORECASE)
                     minigame_html = "<div class='minigame-container'>"
                     for m in m_list:
                         if m.strip():
-                            minigame_html += f"<div style='margin-bottom: 5px; color: #FFFFFF;'>🔹 <b>{m.strip()}</b></div>"
+                            minigame_html += f"<div style='margin-bottom: 5px; color: #FFFFFF;'>🔹 <b>{html.escape(m.strip())}</b></div>"
                     minigame_html += "</div>"
                     
                     st.markdown(minigame_html, unsafe_allow_html=True)

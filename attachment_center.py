@@ -22,7 +22,14 @@ GDRIVE_ENABLED = False
 
 ### --- HẰNG SỐ & ĐỊNH CẤU HÌNH ---
 ### ID thư mục mẹ trên Google Drive (Mọi thư mục con như 109, 110 sẽ được tạo ở đây)
-PARENT_FOLDER_ID = st.secrets.get("gdrive", {}).get("parent_folder_id", "YOUR_GOOGLE_DRIVE_PARENT_FOLDER_ID")
+def get_gdrive_parent_folder_id():
+    try:
+        return st.secrets.get("gdrive", {}).get("parent_folder_id", "YOUR_GOOGLE_DRIVE_PARENT_FOLDER_ID")
+    except Exception:
+        return "YOUR_GOOGLE_DRIVE_PARENT_FOLDER_ID"
+
+def _escape_drive_query_value(value):
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
 
 ### --- HÀM KHỞI TẠO GOOGLE DRIVE SERVICE ---
 @st.cache_resource
@@ -45,7 +52,13 @@ def get_gdrive_service():
 ### --- CÁC HÀM XỬ LÝ GOOGLE DRIVE ---
 def find_or_create_folder(service, folder_name, parent_id):
     """Tìm thư mục con bằng tên dưới thư mục mẹ. Nếu chưa có thì tạo mới."""
-    query = f"name = '{folder_name}' and '{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    folder_name = str(folder_name).strip()
+    if not folder_name:
+        st.error("❌ Tên thư mục không được để trống.")
+        return None
+    safe_name = _escape_drive_query_value(folder_name)
+    safe_parent = _escape_drive_query_value(parent_id)
+    query = f"name = '{safe_name}' and '{safe_parent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     try:
         results = service.files().list(q=query, fields="files(id, name)").execute()
         items = results.get("files", [])
@@ -83,37 +96,43 @@ def upload_file_to_drive(service, file_bytes, filename, mime_type, folder_id):
 
 ### --- CÁC HÀM NÉN HÌNH ẢNH & VIDEO (TỐI ƯU DISK-BASED TRÁNH SẬP RAM) ---
 def compress_image(image_bytes, file_ext, target_size_mb=20.0):
-    """Giảm chất lượng hình ảnh về dưới mức dung lượng mục tiêu (20MB)"""
+    """Giảm chất lượng hình ảnh về dưới mức dung lượng mục tiêu (20MB).
+    Trả về (bytes, success, output_ext, output_mime).
+    """
     target_size_bytes = target_size_mb * 1024 * 1024
     if len(image_bytes) <= target_size_bytes:
-        return image_bytes, False
+        return image_bytes, False, file_ext, None
         
     try:
         # Ghi file tạm ra ổ đĩa thay vì xử lý hoàn toàn trên RAM để bảo vệ 1GB RAM của Streamlit
         with tempfile.TemporaryDirectory() as temp_dir:
-            input_path = os.path.join(temp_dir, f"temp_input{file_ext}")
+            safe_ext = file_ext if re.match(r'^\.[a-z0-9]+$', file_ext) else ".img"
+            input_path = os.path.join(temp_dir, f"temp_input{safe_ext}")
             with open(input_path, "wb") as f:
                 f.write(image_bytes)
             
-            img = Image.open(input_path)
-            if img.mode in ("RGBA", "P"):
-                img = img.convert("RGB")
-            
-            quality = 90
-            output_path = os.path.join(temp_dir, "temp_output.jpg")
-            img.save(output_path, "JPEG", quality=quality)
-            
-            while os.path.getsize(output_path) > target_size_bytes and quality > 10:
-                quality -= 10
+            with Image.open(input_path) as img:
+                if img.mode in ("RGBA", "P"):
+                    img = img.convert("RGB")
+                
+                quality = 90
+                output_path = os.path.join(temp_dir, "temp_output.jpg")
                 img.save(output_path, "JPEG", quality=quality)
                 
-            with open(output_path, "rb") as f:
-                compressed_bytes = f.read()
+                while os.path.getsize(output_path) > target_size_bytes and quality > 10:
+                    quality -= 10
+                    img.save(output_path, "JPEG", quality=quality)
                 
-            return compressed_bytes, True
+                if os.path.getsize(output_path) > target_size_bytes:
+                    return image_bytes, False, file_ext, None
+                
+                with open(output_path, "rb") as f:
+                    compressed_bytes = f.read()
+                
+                return compressed_bytes, True, ".jpg", "image/jpeg"
     except Exception as e:
         st.error(f"❌ Lỗi khi nén ảnh: {e}")
-        return image_bytes, False
+        return image_bytes, False, file_ext, None
 
 def get_video_duration(input_path):
     """Sử dụng ffprobe để lấy thời lượng video phục vụ tính toán bitrate"""
@@ -126,74 +145,68 @@ def get_video_duration(input_path):
     except Exception:
         return None
 
-def compress_video(video_bytes, target_size_mb=20.0):
-    """Nén video về dưới 20MB bằng cách tự động tính toán bitrate và dùng ffmpeg"""
+def compress_video(video_bytes, file_ext=".mp4", target_size_mb=20.0):
+    """Nén video về dưới 20MB bằng cách tự động tính toán bitrate và dùng ffmpeg.
+    Trả về (bytes, success, output_ext, output_mime).
+    """
     target_size_bytes = target_size_mb * 1024 * 1024
     if len(video_bytes) <= target_size_bytes:
-        return video_bytes, False
+        return video_bytes, False, file_ext, None
         
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            input_path = os.path.join(temp_dir, "temp_input.mp4")
+            safe_ext = file_ext if re.match(r'^\.[a-z0-9]+$', file_ext) else ".mp4"
+            input_path = os.path.join(temp_dir, f"temp_input{safe_ext}")
             output_path = os.path.join(temp_dir, "temp_output.mp4")
             
             with open(input_path, "wb") as f:
                 f.write(video_bytes)
                 
             duration = get_video_duration(input_path)
-            if not duration:
-                return video_bytes, False
+            if not duration or duration <= 0:
+                return video_bytes, False, file_ext, None
                 
-            # Tính toán bitrate mục tiêu (trừ hao 15% cho audio và container overhead)
-            target_bitrate_kbps = int((target_size_bytes * 8) / (duration * 1000) * 0.85)
+            # Tính tổng bitrate mục tiêu (trừ hao 15% container overhead) rồi trừ bitrate audio
+            total_bitrate_kbps = int((target_size_bytes * 8) / (duration * 1000) * 0.85)
+            audio_bitrate_kbps = 128 if total_bitrate_kbps > 384 else 64
+            target_bitrate_kbps = total_bitrate_kbps - audio_bitrate_kbps
+            if target_bitrate_kbps <= 0:
+                return video_bytes, False, file_ext, None
             
             # Chạy ffmpeg
             cmd = [
                 "ffmpeg", "-y", "-i", input_path,
                 "-b:v", f"{target_bitrate_kbps}k",
                 "-maxrate", f"{target_bitrate_kbps}k",
-                "-bufsize", f"{target_bitrate_kbps // 2}k",
+                "-bufsize", f"{max(target_bitrate_kbps // 2, 1)}k",
                 "-c:v", "libx264", "-pix_fmt", "yuv420p",
                 "-profile:v", "baseline", "-level", "3.0",
-                "-c:a", "aac", "-b:a", "128k",
+                "-c:a", "aac", "-b:a", f"{audio_bitrate_kbps}k",
                 output_path
             ]
             
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            if (
+                result.returncode == 0
+                and os.path.exists(output_path)
+                and 0 < os.path.getsize(output_path) <= target_size_bytes
+            ):
                 with open(output_path, "rb") as f:
                     compressed_bytes = f.read()
-                return compressed_bytes, True
+                return compressed_bytes, True, ".mp4", "video/mp4"
             
-        return video_bytes, False
+        return video_bytes, False, file_ext, None
     except Exception as e:
         st.error(f"❌ Lỗi khi nén video: {e}")
-        return video_bytes, False
+        return video_bytes, False, file_ext, None
 
 ### --- HÀM CHÍNH SHOW GIAO DIỆN CHUYỂN TỪ APP CHÍNH ---
 def show_attachment_center():
-    # CSS Khóa cứng giao diện tối và căn chỉnh footer đúng bản sắc Nobita
     st.markdown(
         """
         <style>
         #MainMenu {visibility: hidden;}
-        .nobita-footer {
-            position: fixed;
-            left: 0;
-            bottom: 0;
-            width: 100%;
-            background-color: #0E1117;
-            color: #888888;
-            text-align: center;
-            padding: 10px 0;
-            font-size: 12px;
-            border-top: 1px solid #30363D;
-            z-index: 9999;
-        }
-        .main-container-spacer {
-            height: 80px;
-        }
         .stButton>button {
             width: 100%;
         }
@@ -226,12 +239,16 @@ def show_attachment_center():
         file_size_mb = len(file_bytes) / (1024 * 1024)
         mime_type = uploaded_file.type
         file_ext = os.path.splitext(file_name)[1].lower()
+        file_signature = (file_name, len(file_bytes))
         
         # Khởi tạo session state để lưu trạng thái file đã xử lý
-        if "processed_file" not in st.session_state or st.session_state.get("original_name") != file_name:
+        if "processed_file" not in st.session_state or st.session_state.get("original_signature") != file_signature:
             st.session_state.processed_file = None
             st.session_state.is_compressed = False
             st.session_state.original_name = file_name
+            st.session_state.original_signature = file_signature
+            st.session_state.processed_ext = file_ext
+            st.session_state.processed_mime = mime_type
             st.session_state.compression_ratio = 0.0
             st.session_state.show_upload_form = False
             
@@ -247,20 +264,24 @@ def show_attachment_center():
                     st.success("✅ File gốc đã dưới 20MB! Sẵn sàng tải về hoặc upload thẳng lên Drive.")
                     st.session_state.processed_file = file_bytes
                     st.session_state.is_compressed = False
+                    st.session_state.processed_ext = file_ext
+                    st.session_state.processed_mime = mime_type
                 else:
                     with st.spinner("🔄 Đang xử lý nén file dưới 20MB..."):
                         if file_ext in [".png", ".jpg", ".jpeg"]:
-                            compressed_bytes, ok = compress_image(file_bytes, file_ext)
+                            compressed_bytes, ok, out_ext, out_mime = compress_image(file_bytes, file_ext)
                         elif file_ext in [".mp4", ".mov", ".avi", ".mkv"]:
-                            compressed_bytes, ok = compress_video(file_bytes)
+                            compressed_bytes, ok, out_ext, out_mime = compress_video(file_bytes, file_ext=file_ext)
                         else:
-                            compressed_bytes, ok = file_bytes, False
+                            compressed_bytes, ok, out_ext, out_mime = file_bytes, False, file_ext, mime_type
                             
                         if ok:
                             final_size_mb = len(compressed_bytes) / (1024 * 1024)
                             ratio = (1 - (len(compressed_bytes) / len(file_bytes))) * 100
                             st.session_state.processed_file = compressed_bytes
                             st.session_state.is_compressed = True
+                            st.session_state.processed_ext = out_ext or file_ext
+                            st.session_state.processed_mime = out_mime or mime_type
                             st.session_state.compression_ratio = ratio
                             
                             st.success(f"🎉 Nén thành công! Dung lượng mới: **{final_size_mb:.2f} MB** (Giảm **{ratio:.1f}%**)")
@@ -272,24 +293,27 @@ def show_attachment_center():
             # Nếu đã có file được xử lý, hiển thị nút tải về
             if st.session_state.processed_file is not None:
                 out_filename = file_name
+                out_mime = mime_type
                 if st.session_state.is_compressed:
-                    name_part, ext_part = os.path.splitext(file_name)
-                    out_filename = f"{name_part}_compressed{ext_part}"
+                    name_part, _ = os.path.splitext(file_name)
+                    out_ext = st.session_state.get("processed_ext", file_ext)
+                    out_filename = f"{name_part}_compressed{out_ext}"
+                    out_mime = st.session_state.get("processed_mime", mime_type)
                     
                 st.download_button(
                     label="📥 Tải file tạm thời",
                     data=st.session_state.processed_file,
                     file_name=out_filename,
-                    mime=mime_type
+                    mime=out_mime
                 )
                 
         with col2:
             # Nút Upload Google Drive
-            st.caption("⏳ *Dev đang lỏ! Vui lòng chờ build sau*")
+            st.caption("⏳ Tính năng upload Google Drive đang tạm tắt.")
             upload_disabled = not GDRIVE_ENABLED
             upload_label = "☁️ Upload Google Drive"
             if upload_disabled:
-                upload_label += " [In-process]"
+                upload_label += " [Tạm tắt]"
                 
             if st.button(upload_label, type="secondary", disabled=upload_disabled):
                 st.session_state.show_upload_form = True
@@ -308,9 +332,10 @@ def show_attachment_center():
                 default_save_name = match.group(2)
             
             if st.session_state.processed_file is not None and st.session_state.is_compressed:
-                name_part, ext_part = os.path.splitext(default_save_name)
+                name_part, _ = os.path.splitext(default_save_name)
+                out_ext = st.session_state.get("processed_ext", file_ext)
                 if "_compressed" not in name_part:
-                    default_save_name = f"{name_part}_compressed{ext_part}"
+                    default_save_name = f"{name_part}_compressed{out_ext}"
             
             with st.form("gdrive_upload_form"):
                 target_folder = st.text_input("📁 Tên thư mục lưu trữ (Ví dụ: 055, 109):", value=default_folder)
@@ -324,10 +349,11 @@ def show_attachment_center():
                     else:
                         with st.spinner("📤 Đang tải file lên Google Drive..."):
                             upload_bytes = st.session_state.processed_file if st.session_state.processed_file is not None else file_bytes
+                            upload_mime = st.session_state.get("processed_mime", mime_type) if st.session_state.processed_file is not None else mime_type
                             
-                            folder_id = find_or_create_folder(service, target_folder, PARENT_FOLDER_ID)
+                            folder_id = find_or_create_folder(service, target_folder, get_gdrive_parent_folder_id())
                             if folder_id:
-                                uploaded_gfile = upload_file_to_drive(service, upload_bytes, save_name, mime_type, folder_id)
+                                uploaded_gfile = upload_file_to_drive(service, upload_bytes, save_name, upload_mime, folder_id)
                                 if uploaded_gfile:
                                     st.success(f"🎉 Tải lên thành công! File ID: `{uploaded_gfile.get('id')}`")
                                     st.markdown(f"🔗 **Đường dẫn truy cập:** [{uploaded_gfile.get('webViewLink')}]({uploaded_gfile.get('webViewLink')})")
@@ -338,4 +364,4 @@ def show_attachment_center():
                                 st.error("❌ Không thể xác định thư mục lưu trữ.")
                                 
         if GDRIVE_ENABLED and service is None:
-            st.info("💡 Hướng dẫn cấu hình st.secrets nằm trong file README-v5.md.")
+            st.info("💡 Vui lòng cấu hình `gcp_service_account` và `gdrive.parent_folder_id` trong `st.secrets`.")
