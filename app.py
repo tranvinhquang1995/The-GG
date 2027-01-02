@@ -71,7 +71,7 @@ st.markdown("""
     }
     .tooltip-container .tooltip-image {
         visibility: hidden;
-        position: absolute;
+        position: fixed;
         z-index: 99999;
         border: 3px solid #FF4B4B;
         border-radius: 8px;
@@ -79,14 +79,15 @@ st.markdown("""
         padding: 5px;
         box-shadow: 0 4px 15px rgba(0,0,0,0.6);
         top: 50%;
-        left: 102%;
+        right: 24px;
         transform: translateY(-50%);
         opacity: 0;
         transition: opacity 0.2s ease, visibility 0.2s ease;
+        pointer-events: none;
         
-        /* Tăng kích thước hình ảnh lên 50% (Rộng tối đa 375px, Cao tối đa 270px) */
-        max-width: 375px;
-        max-height: 270px;
+        /* Giới hạn kích thước để không bị tràn khỏi viewport */
+        max-width: min(375px, calc(100vw - 48px));
+        max-height: min(270px, calc(100vh - 48px));
         width: auto;
         height: auto;
     }
@@ -118,12 +119,14 @@ def render_portal_link(portal_link):
         if urlparse(url).scheme in ("http", "https"):
             st.markdown(f"**🔗 Đường dẫn truy cập:** {html.escape(label)}: [{url}]({url})")
         else:
-            st.markdown(f"**🔗 Đường dẫn truy cập:** {html.escape(label)}: `{url}`")
+            st.markdown(f"**🔗 Đường dẫn truy cập:** {html.escape(label)}")
+        st.code(url, language="")
     else:
         if urlparse(link_str).scheme in ("http", "https"):
             st.markdown(f"**🔗 Đường dẫn truy cập:** [{link_str}]({link_str})")
         else:
-            st.markdown(f"**🔗 Đường dẫn truy cập:** `{link_str}`")
+            st.markdown("**🔗 Đường dẫn truy cập:**")
+        st.code(link_str, language="")
 
 def render_game_card(portal, game_name, category=None):
     game_name_str = str(game_name).strip()
@@ -229,20 +232,24 @@ df_games = load_games_data(G_SHEET_GAMES_URL)
 df_accounts = load_accounts_data(G_SHEET_ACCOUNTS_URL)
 
 if df_games is not None:
+    # Chuyển chế độ màn hình bằng Radio ngang ở đầu trang
+    app_mode = st.radio(
+        "Chế độ màn hình",
+        options=["🎮 Quản lý Cổng Game", "📎 Attachment Center"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="app_mode",
+    )
+
     # --- PHẦN SIDEBAR TRÁI ---
     st.sidebar.markdown("<h2 style='text-align: center; color: #FF4B4B;'>🎮 THE GG APP</h2>", unsafe_allow_html=True)
     st.sidebar.write("---")
     
-    # 🧭 QUẢN LÝ HIỂN THỊ SIDEBAR DỰA TRÊN CHẾ ĐỘ MÀN HÌNH (st.session_state.app_mode)
-    if st.session_state.app_mode == "🎮 Quản lý Cổng Game":
+    # 🧭 QUẢN LÝ HIỂN THỊ SIDEBAR DỰA TRÊN CHẾ ĐỘ MÀN HÌNH (app_mode)
+    if app_mode == "🎮 Quản lý Cổng Game":
         # Nút bấm làm mới dữ liệu thủ công
         if st.sidebar.button("🔄 Làm mới dữ liệu", use_container_width=True):
             st.cache_data.clear()
-            st.rerun()
-            
-        # Nút bấm chuyển trang sang Attachment Center (Mỗi nút 1 dòng cân đối)
-        if st.sidebar.button("📎 Attachment Center", use_container_width=True):
-            st.session_state.app_mode = "📎 Attachment Center"
             st.rerun()
 
         # Danh sách các Portal duy nhất
@@ -269,20 +276,8 @@ if df_games is not None:
         if df_accounts is not None and not df_accounts.empty:
             st.sidebar.write(f"- Tổng số tài khoản test: `{len(df_accounts)}`")
             
-    elif st.session_state.app_mode == "📎 Attachment Center":
-        # Nút bấm chuyển quay trở lại trang chủ
-        if st.sidebar.button("🎮 Quản lý Cổng Game", use_container_width=True):
-            st.session_state.app_mode = "🎮 Quản lý Cổng Game"
-            st.rerun()
-            
+    elif app_mode == "📎 Attachment Center":
         st.sidebar.info("💡 Upload file ảnh/video và nhấn **Compress (Nén file)** để giảm dung lượng xuống dưới 20MB.  \n*(Tính năng upload Google Drive đang tạm tắt.)*")
-        
-    # Thêm Copyright trong Sidebar
-    st.sidebar.write("---")
-    st.sidebar.markdown(
-        "<div style='text-align: center; color: #888888; font-size: 11px;'>© 2026 The GG App<br>Developed by <b>Nobita</b></div>", 
-        unsafe_allow_html=True
-    )
 
     # ================= MÀN HÌNH CHÍNH =================
     if st.session_state.app_mode == "🎮 Quản lý Cổng Game":
